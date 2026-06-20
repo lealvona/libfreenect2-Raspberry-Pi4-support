@@ -31,10 +31,17 @@
 #include <libfreenect2/protocol/response.h>
 #include <libfreenect2/logging.h>
 
-#define GLFW_INCLUDE_ES31
 #include "flextGLES.h"
 //#include "flextGL.h"
-#include <GLFW/glfw3.h>
+// Headless surfaceless-EGL backend (replaces GLFW for the GL context).
+// NOTE: flextGLES.h already declares all GL types/enums (via KHR/khrplatform.h),
+// so we must NOT include <GLES3/gl3.h> here or types collide. EGL headers are safe.
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+
+#ifndef EGL_PLATFORM_SURFACELESS_MESA
+#define EGL_PLATFORM_SURFACELESS_MESA 0x31DD
+#endif
 
 #include <fstream>
 #include <string>
@@ -51,30 +58,93 @@ for (GLenum glerror = glGetError(); glerror != GL_NO_ERROR; glerror = glGetError
 namespace libfreenect2
 {
 
+// Headless GL context handle. The whole library shares a single surfaceless
+// EGLDisplay (g_egl_display), so the per-processor handle is just an EGLContext.
+typedef EGLContext GLContextHandle;
+
+// Single shared surfaceless EGL display for all OpenGL depth processors.
+static EGLDisplay g_egl_display = EGL_NO_DISPLAY;
+
+// Create a headless GLES-3.1 context on the surfaceless-EGL display, sharing
+// objects with `share` if it is a real context (else EGL_NO_CONTEXT).
+// Initializes g_egl_display on first call. Returns EGL_NO_CONTEXT on failure.
+static GLContextHandle createHeadlessGLESContext(GLContextHandle share)
+{
+  if (g_egl_display == EGL_NO_DISPLAY)
+  {
+    PFNEGLGETPLATFORMDISPLAYEXTPROC getPD =
+      (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+    g_egl_display = getPD
+      ? getPD(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL)
+      : eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (g_egl_display == EGL_NO_DISPLAY)
+    {
+      LOG_ERROR << "(ES)Failed to get surfaceless EGL display.";
+      return EGL_NO_CONTEXT;
+    }
+    EGLint maj = 0, min = 0;
+    if (eglInitialize(g_egl_display, &maj, &min) != EGL_TRUE)
+    {
+      LOG_ERROR << "(ES)Failed to initialize EGL.";
+      g_egl_display = EGL_NO_DISPLAY;
+      return EGL_NO_CONTEXT;
+    }
+  }
+
+  eglBindAPI(EGL_OPENGL_ES_API);
+
+  EGLint cfg_attrs[] = {
+    EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+    EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+    EGL_NONE
+  };
+  EGLConfig config;
+  EGLint num_config = 0;
+  if (eglChooseConfig(g_egl_display, cfg_attrs, &config, 1, &num_config) != EGL_TRUE
+      || num_config < 1)
+  {
+    LOG_ERROR << "(ES)Failed to choose EGL config.";
+    return EGL_NO_CONTEXT;
+  }
+
+  EGLint ctx_attrs[] = {
+    EGL_CONTEXT_MAJOR_VERSION, 3,
+    EGL_CONTEXT_MINOR_VERSION, 1,
+    EGL_NONE
+  };
+  EGLContext ctx = eglCreateContext(g_egl_display, config, share, ctx_attrs);
+  if (ctx == EGL_NO_CONTEXT)
+  {
+    LOG_ERROR << "(ES)Failed to create GLES 3.1 context.";
+    return EGL_NO_CONTEXT;
+  }
+  return ctx;
+}
+
 struct ChangeCurrentOpenGLContext
 {
-  GLFWwindow *last_ctx;
+  GLContextHandle last_ctx;
 
-  ChangeCurrentOpenGLContext(GLFWwindow *new_context);
+  ChangeCurrentOpenGLContext(GLContextHandle new_context);
   ~ChangeCurrentOpenGLContext();
 };
 
-ChangeCurrentOpenGLContext::ChangeCurrentOpenGLContext(GLFWwindow *new_context)
+ChangeCurrentOpenGLContext::ChangeCurrentOpenGLContext(GLContextHandle new_context)
 {
-  last_ctx = glfwGetCurrentContext();
-  glfwMakeContextCurrent(new_context);
+  last_ctx = eglGetCurrentContext();
+  eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, new_context);
 }
 
 ChangeCurrentOpenGLContext::~ChangeCurrentOpenGLContext()
 {
   //LOG_INFO << "restoring context!";
-  if(last_ctx != 0)
+  if(last_ctx != EGL_NO_CONTEXT)
   {
-    glfwMakeContextCurrent(last_ctx);
+    eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, last_ctx);
   }
   else
   {
-    glfwMakeContextCurrent(0);
+    eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
   }
 }
 
@@ -418,7 +488,7 @@ public:
 class OpenGLDepthPacketProcessorImpl : public WithOpenGLESBindings, public WithPerfLogging
 {
 public:
-  GLFWwindow *opengl_context_ptr;
+  GLContextHandle opengl_context_ptr;
   libfreenect2::DepthPacketProcessor::Config config;
 
   GLuint square_vbo, square_vao, stage1_framebuffer, filter1_framebuffer, stage2_framebuffer, filter2_framebuffer;
@@ -457,7 +527,7 @@ public:
     float u, v;
   };
 
-  OpenGLDepthPacketProcessorImpl(GLFWwindow *new_opengl_context_ptr, bool debug) :
+  OpenGLDepthPacketProcessorImpl(GLContextHandle new_opengl_context_ptr, bool debug) :
     opengl_context_ptr(new_opengl_context_ptr),
     square_vbo(0),
     square_vao(0),
@@ -477,8 +547,11 @@ public:
       delete gl();
       gl(0);
     }
-    glfwDestroyWindow(opengl_context_ptr);
-    opengl_context_ptr = 0;
+    if(opengl_context_ptr != EGL_NO_CONTEXT && g_egl_display != EGL_NO_DISPLAY)
+    {
+      eglDestroyContext(g_egl_display, opengl_context_ptr);
+    }
+    opengl_context_ptr = EGL_NO_CONTEXT;
   }
   
   virtual void onOpenGLBindingsChanged(OpenGLESBindings *b) 
@@ -518,11 +591,6 @@ public:
     //debug.gl(b);
   }
 
-  static void glfwErrorCallback(int error, const char* description)
-  {
-    LOG_ERROR << "GLFW error " << error << " " << description;
-  }
-
   void checkFBO(GLenum target)
   {
     GLenum status = gl()->glCheckFramebufferStatus(target);
@@ -537,9 +605,10 @@ public:
   void initialize()
   {
     ChangeCurrentOpenGLContext ctx(opengl_context_ptr);
-    
-    int major = glfwGetWindowAttrib(opengl_context_ptr, GLFW_CONTEXT_VERSION_MAJOR);
-    int minor = glfwGetWindowAttrib(opengl_context_ptr, GLFW_CONTEXT_VERSION_MINOR);
+
+    GLint major = 0, minor = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &major);
+    glGetIntegerv(GL_MINOR_VERSION, &minor);
 
     /*if (major * 10 + minor < 31) {
         LOG_ERROR << "OpenGL version 3.1 not supported.";
@@ -935,41 +1004,20 @@ public:
 
 OpenGLDepthPacketProcessor::OpenGLDepthPacketProcessor(void *parent_opengl_context_ptr, bool debug)
 {
-  GLFWwindow* parent_window = (GLFWwindow *)parent_opengl_context_ptr;
+  // Always headless: surfaceless EGL, no window. The `debug` visible-window path
+  // is not supported in the headless backend.
+  GLContextHandle parent_ctx =
+    parent_opengl_context_ptr ? (GLContextHandle)parent_opengl_context_ptr : EGL_NO_CONTEXT;
 
-  GLFWerrorfun prev_func = glfwSetErrorCallback(&OpenGLDepthPacketProcessorImpl::glfwErrorCallback);
-  if (prev_func)
-    glfwSetErrorCallback(prev_func);
+  GLContextHandle ctx = createHeadlessGLESContext(parent_ctx);
 
-  // init glfw - if already initialized nothing happens
-  if (glfwInit() == GL_FALSE)
+  if (ctx == EGL_NO_CONTEXT)
   {
-      LOG_ERROR << "(ES)Failed to initialize GLFW.";
-      exit(-1);
-  }
-  
-  // setup context
-  glfwDefaultWindowHints();
-  glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-#ifdef __APPLE__
-  glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 2);
-  glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
-  glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-#else
-  glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
-  glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_ES_API);
-#endif
-  glfwWindowHint(GLFW_VISIBLE, debug ? GL_TRUE : GL_FALSE);
-
-  GLFWwindow* window = glfwCreateWindow(1024, 848, "OpenGLDepthPacketProcessor", 0, parent_window);
-
-  if (window == NULL)
-  {
-      LOG_ERROR << "(ES)Failed to create opengl window.";
+      LOG_ERROR << "(ES)Failed to create headless GLES context.";
       exit(-1);
   }
 
-  impl_ = new OpenGLDepthPacketProcessorImpl(window, debug);
+  impl_ = new OpenGLDepthPacketProcessorImpl(ctx, debug);
   impl_->initialize();
 }
 
@@ -1044,13 +1092,13 @@ void OpenGLDepthPacketProcessor::process(const DepthPacket &packet)
 
   impl_->startTiming();
 
-  glfwMakeContextCurrent(impl_->opengl_context_ptr);
+  eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, impl_->opengl_context_ptr);
 
   std::copy(packet.buffer, packet.buffer + packet.buffer_length/10*9, impl_->input_data.data);
   impl_->input_data.upload();
   impl_->run(&ir, &depth);
 
-  if(impl_->do_debug) glfwSwapBuffers(impl_->opengl_context_ptr);
+  // Surfaceless: no buffer to swap (debug-window path unsupported headless).
 
   impl_->stopTiming(LOG_INFO);
 

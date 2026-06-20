@@ -42,8 +42,18 @@
 #include <chrono>
 #endif
 
-#ifdef LIBFREENECT2_WITH_OPENGL_SUPPORT
-#include <GLFW/glfw3.h>
+#if !defined(LIBFREENECT2_WITH_CXX11_SUPPORT) && defined(LIBFREENECT2_WITH_OPENGL_SUPPORT)
+// Headless EGL backend has no GLFW; use a monotonic clock for the perf timer.
+#include <time.h>
+namespace
+{
+inline double monotonicSeconds()
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+}
 #endif
 
 namespace libfreenect2
@@ -198,9 +208,6 @@ class Timer
 
   Timer()
   {
-#if defined(LIBFREENECT2_WITH_OPENGL_SUPPORT)
-    glfwInit();
-#endif
     reset();
   }
 
@@ -231,12 +238,12 @@ class Timer
 
   void start()
   {
-    time_start = glfwGetTime();
+    time_start = monotonicSeconds();
   }
 
   double stop()
   {
-    double this_duration = glfwGetTime() - time_start;
+    double this_duration = monotonicSeconds() - time_start;
     duration += this_duration;
     count++;
     return this_duration;

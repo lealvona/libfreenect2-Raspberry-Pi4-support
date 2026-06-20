@@ -265,25 +265,24 @@ ENDIF()
 
 SET(HAVE_OpenGL disabled)
 IF(ENABLE_OPENGL_AS_ES31)
-  FIND_PACKAGE(GLFW3)
-  FIND_PACKAGE(OpenGL)
+  # Headless surfaceless-EGL backend: depend on EGL + GLESv2, not GLFW.
+  FIND_LIBRARY(EGL_LIBRARY NAMES EGL)
+  FIND_LIBRARY(GLESv2_LIBRARY NAMES GLESv2)
   SET(HAVE_OpenGL no)
-  IF(GLFW3_FOUND AND OPENGL_FOUND)
+  IF(EGL_LIBRARY AND GLESv2_LIBRARY)
     SET(LIBFREENECT2_WITH_OPENGL_SUPPORT 1)
     SET(HAVE_OpenGL yes)
 
-    INCLUDE_DIRECTORIES(${GLFW3_INCLUDE_DIRS})
-
-    LIST(APPEND LIBFREENECT2_DLLS ${GLFW3_DLL})
     LIST(APPEND LIBRARIES
-      ${GLFW3_LIBRARIES}
-      ${OPENGL_gl_LIBRARY}
+      ${EGL_LIBRARY}
+      ${GLESv2_LIBRARY}
     )
     LIST(APPEND SOURCES
 	# new test file added
 	  src/flextGLES.cpp
 	# --------------------
-      src/flextGL.cpp
+	# src/flextGL.cpp omitted: desktop-GL flext loader (unused by the ES31
+	# processor) that hard-links GLFW, which the headless EGL build drops.
       src/opengl_depth_packet_processor.cpp
     )
 
